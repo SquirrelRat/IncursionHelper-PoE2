@@ -21,11 +21,6 @@ During the Incursion encounter, the plugin visualizes the Altar activation progr
 *   **Progress Counter:** Displays a clear text counter (e.g., "Incursion: 2/6") near the Altar to track how many pedestals have been activated.
 *   **Pedestal Status:** Highlights individual pedestals to show if they are **Queued** (Next) or **Activated**.
 
-<p float="left">
-  <img src="https://github.com/user-attachments/assets/555f2314-4ea3-4450-80fd-937110e2d709" width="45%" />
-  <img src="https://github.com/user-attachments/assets/e0d7ae46-058a-427e-976d-684cedb8225e" width="45%" />
-</p>
-
 <img width="589" alt="Altar encounter: numbered pedestals, the NEXT marker and the Incursion counter at 1/6" src="screenshots/altar-progress.png" />
 
 ---
@@ -34,16 +29,12 @@ During the Incursion encounter, the plugin visualizes the Altar activation progr
 *   **Reward Benches:** Identifies and labels in-world benches (like the Corruption Altar or Gemcutter) so you don't miss them.
 *   **Medallions:** Highlights specific ground items like Medallions to ensure they aren't lost in the clutter.
 
-<img width="213" alt="Item Highlight" src="https://github.com/user-attachments/assets/16fb6627-40d6-4b49-9447-e6768c1540f1" />
-
 ---
 
 
 ### 4. Upgrade Suggestions
 Upgrade helper to show you where cards and tiles match to upgrade different tiles on the board.
   
-<img width="987" height="384" alt="image" src="https://github.com/user-attachments/assets/6c07544a-0e63-406f-a41b-153c4c330076" />
-
 <img width="488" alt="Tile markers on the temple board: green crosses for open upgrade slots, labels naming each upgrade" src="screenshots/temple-tile-highlights.png" />
 
 ---
