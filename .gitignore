@@ -1,0 +1,7 @@
+bin/
+obj/
+Errors.txt
+.vs/
+*.user
+dev/
+Tests/

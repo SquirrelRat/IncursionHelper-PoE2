@@ -14,6 +14,12 @@ public class Settings : ISettings
     
     [Menu("Show Numbers")]
     public ToggleNode ShowNumbers { get; set; } = new ToggleNode(true);
+
+    [Menu("Show Encounter Phase", "Append open/boss/elevator state to the Incursion counter")]
+    public ToggleNode ShowEncounterPhase { get; set; } = new ToggleNode(true);
+
+    [Menu("Animate Pedestals", "Marching dashes along the arrow into NEXT and along temple upgrade flows")]
+    public ToggleNode AnimatePedestals { get; set; } = new ToggleNode(true);
     
     [Menu("Show Circles")]
     public ToggleNode ShowCircles { get; set; } = new ToggleNode(true);
@@ -57,17 +63,11 @@ public class Settings : ISettings
     [Menu("Circle Radius")]
     public RangeNode<float> CircleRadius { get; set; } = new RangeNode<float>(25f, 10f, 50f);
     
-    [Menu("Circle Segments")]
-    public RangeNode<int> CircleSegments { get; set; } = new RangeNode<int>(32, 8, 64);
-    
     [Menu("Circle Thickness")]
     public RangeNode<int> CircleThickness { get; set; } = new RangeNode<int>(3, 1, 10);
     
     [Menu("Number Scale")]
     public RangeNode<float> NumberScale { get; set; } = new RangeNode<float>(1.0f, 0.5f, 2.0f);
-
-    [Menu("Arc Multiplier", "Controls the curve of the connection lines. 0 for straight lines.")]
-    public RangeNode<float> ArcMultiplier { get; set; } = new RangeNode<float>(0.2f, 0f, 1f);
 
     [Menu("Auto-hide on Hover", "Hide overlays when hovering a tile with a tooltip")]
     public ToggleNode AutoHideOnHover { get; set; } = new ToggleNode(true);
