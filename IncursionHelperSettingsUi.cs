@@ -76,7 +76,7 @@ public partial class IncursionHelper
 
         UiHelpers.SectionHeader("Hover");
         ToggleRow("Auto-hide on hover", Settings.AutoHideOnHover, "autohide",
-            "Hide a tile or pedestal overlay while its tooltip is open.");
+            "Hide a tile or card label only where the game tooltip covers it. Upgrade lines always stay.");
     }
 
     private void DrawPedestalsTab()

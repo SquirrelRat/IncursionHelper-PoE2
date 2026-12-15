@@ -34,6 +34,8 @@ During the Incursion encounter, the plugin visualizes the Altar activation progr
 
 ### 4. Upgrade Suggestions
 Upgrade helper to show you where cards and tiles match to upgrade different tiles on the board.
+
+Click a room card to pick it up: the plugin draws a line from the card to every empty tile next to a room it upgrades, with a plus sign on the tile. The regular upgrade lines hide while a card is picked up so the board stays readable. Hovering a tile still outlines the card lines that touch it. An open tooltip stays in front: the overlay and its lines are cut off at the tooltip's edge so the tooltip stays readable.
   
 <img width="488" alt="Tile markers on the temple board: green crosses for open upgrade slots, labels naming each upgrade" src="screenshots/temple-tile-highlights.png" />
 
@@ -50,7 +52,7 @@ Upgrade helper to show you where cards and tiles match to upgrade different tile
 
 Open the menu with **F12** and pick IncursionHelper. The page has four tabs on the left, with the plugin name and version above them.
 
-General holds the master switch, the encounter phase suffix on the Incursion counter, and auto-hide on hover. Pedestals covers the discs: whether the rings show, their radius and thickness, the order numbers and their size, the link lines, and the pedestal animation. Rewards covers the bench labels: visibility, text size, and the title and description colours. Colours holds the five pedestal and number colours, plus multi-colour upgrades and upgrade lines.
+General holds the master switch, the encounter phase suffix on the Incursion counter, and auto-hide on hover, which hides a label only where an open tooltip covers it. Pedestals covers the discs: whether the rings show, their radius and thickness, the order numbers and their size, the link lines, and the pedestal animation. Rewards covers the bench labels: visibility, text size, and the title and description colours. Colours holds the five pedestal and number colours, plus multi-colour upgrades and upgrade lines.
 
 Drag a slider on its track, or click the number to type a value. These are the same settings the old menu used, so an existing settings file keeps its values.
 

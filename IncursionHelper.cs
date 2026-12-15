@@ -364,9 +364,10 @@ namespace IncursionHelper
             _foundConsolePanel = null;
             _lastTempleUpdate = DateTime.MinValue;
             _presentTileIds.Clear();
-            _spotlightTargets.Clear();
-            _spotlightActive = false;
-            _spotlightSlot = -1;
+            _activatedSlot = -1;
+            _activatedTargets.Clear();
+            _activatedStart = null;
+            _lastCardSelectPoll = DateTime.MinValue;
             _tooltipRect = null;
             _tilesByType.Clear();
             _typeColors.Clear();
@@ -749,108 +750,254 @@ namespace IncursionHelper
             var freshPanel = _pollPanel ?? panel;
             if (tilesContainer == null) return;
 
-            var tilePositions = new Dictionary<string, List<Vector2>>();
-            ComputeSpotlight(freshPanel);
+            ComputeCardState(freshPanel);
 
-            string hoveredRoomName = null;
-            if (Settings.AutoHideOnHover.Value)
+            var tileKids = tilesContainer.Children;
+            if (tileKids == null) return;
+            var tileCount = Math.Min(tileKids.Count, TempleTileCount);
+
+            // One rect read per tile per frame, shared by the tile
+            // overlays, the placement guide and the hovered-tile test.
+            var tileRects = new RectangleF[tileCount];
+            for (var i = 0; i < tileCount; i++)
             {
-                for (var i = 0; i < tilesContainer.Children.Count; i++)
-                {
-                    // One bad pooled tile must not disable AutoHide.
-                    try
-                    {
-                        var tile = tilesContainer.Children[i];
-                        if (tile.IsVisible && tile.HasShinyHighlight)
-                        {
-                            if (_cachedTileOverlays.TryGetValue(TileCoord(i), out var info))
-                            {
-                                var isGenericWithNoText = info.Color == Color.LightGray && string.IsNullOrEmpty(info.Text);
-                                if (!isGenericWithNoText)
-                                {
-                                    hoveredRoomName = info.Id;
-                                    try
-                                    {
-                                        var tileTip = tile.Tooltip;
-                                        if (tileTip != null && tileTip.IsVisible) _tooltipRect = tileTip.GetClientRect();
-                                    }
-                                    catch { /* tooltip unreadable; overlay draws normally */ }
-                                    RenderRoomCards(freshPanel, _typeColors, tilePositions, hoveredRoomName, _spotlightActive ? _spotlightSlot : -1);
-                                    RenderMedallionCards(freshPanel);
-                                    // Glow frame on the hovered tile (Conq-style expanded frame).
-                                    var glowRect = tile.GetClientRect();
-                                    if (!_tooltipRect.HasValue || !Intersects(glowRect, _tooltipRect.Value))
-                                        DrawDiamondBorder(glowRect, Color.FromArgb(200, 255, 255, 255), 3f, 6f);
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    catch { /* skip one bad tile */ }
-                }
+                try { tileRects[i] = tileKids[i].GetClientRect(); }
+                catch { tileRects[i] = default; }
             }
 
-
-            DrawPlacementHighlights(tilesContainer);
-
-            for (var i = 0; i < tilesContainer.Children.Count; i++)
+            // Hovered tile under the mouse: sets the yellow frame on the
+            // matching card lines and the glow frame on the tile itself.
+            // The game marks many tiles with a shiny highlight while a card
+            // is in hand, so the tile under the cursor wins, not the first
+            // highlighted one in pool order. Never returns early and never
+            // hides the rest of the board.
+            string hoveredRoomName = null;
+            RectangleF? hoveredTileRect = null;
+            var mousePos = Input.MousePosition;
+            for (var i = 0; i < tileCount; i++)
             {
-                // One bad pooled tile must not kill the other 80.
                 try
                 {
-                    var tile = tilesContainer.Children[i];
-                    if (!tile.IsVisible) continue;
-
+                    var tile = tileKids[i];
+                    if (!tile.IsVisible || !tile.HasShinyHighlight) continue;
                     if (!_cachedTileOverlays.TryGetValue(TileCoord(i), out var info)) continue;
-                    if (_tooltipRect.HasValue)
+                    if (info.Color == Color.LightGray && string.IsNullOrEmpty(info.Text)) continue;
+                    var rect = tileRects[i];
+                    if (!rect.Contains(mousePos)) continue;
+                    hoveredRoomName = info.Id;
+                    hoveredTileRect = rect;
+                    // Only trust the tile tooltip while the mouse is on
+                    // that tile; pooled tooltips report IsVisible when no
+                    // tip is shown.
+                    if (Settings.AutoHideOnHover.Value)
                     {
-                        var trect = tile.GetClientRect();
-                        var pillZone = new RectangleF(trect.Center.X - 75, trect.Bottom - 45, 150, 45);
-                        if (Intersects(pillZone, _tooltipRect.Value)) continue;
+                        try
+                        {
+                            var tileTip = tile.Tooltip;
+                            if (tileTip != null && tileTip.IsVisible) _tooltipRect = tileTip.GetClientRect();
+                        }
+                        catch { /* tooltip unreadable; overlay draws normally */ }
                     }
-                    Color? upgradeColor = null;
-                    if (_targetColors.TryGetValue(info.Id, out var c))
-                    {
-                        upgradeColor = c;
-                    }
+                    break;
+                }
+                catch { /* skip one bad tile */ }
+            }
 
+            // Everything below is measured once per frame; the draw below
+            // only replays Graphics calls in up to four clipped slices
+            // around an open tooltip (no element reads, no MeasureText).
+            var tilePositions = new Dictionary<string, List<Vector2>>();
+            var tileDraws = new List<TileDraw>();
+            for (var i = 0; i < tileCount; i++)
+            {
+                try
+                {
+                    if (!tileKids[i].IsVisible) continue;
+                    if (!_cachedTileOverlays.TryGetValue(TileCoord(i), out var info)) continue;
+
+                    Color? upgradeColor = null;
+                    if (_targetColors.TryGetValue(info.Id, out var c)) upgradeColor = c;
                     info.IsUpgradeTarget = upgradeColor.HasValue;
 
-                    var tileRect = DrawTileOverlay(tile, info, upgradeColor, _spotlightActive && !_spotlightTargets.Contains(info.Id));
+                    var rect = tileRects[i];
+                    if (rect.Width <= 0f || rect.Height <= 0f) continue;
 
-                    if (info.IsUpgradeTarget && tileRect != RectangleF.Empty)
+                    var isGeneric = info.Color == Color.LightGray;
+                    if (isGeneric && !info.IsUpgradeTarget && string.IsNullOrEmpty(info.Text)) continue;
+
+                    var textSize = Graphics.MeasureText(info.Text);
+                    var drawPos = new Vector2(rect.Center.X - textSize.X / 2, rect.Bottom - LabelBottomInset);
+                    var bg = new RectangleF(drawPos.X - 2, drawPos.Y - 2, textSize.X + 4, textSize.Y + 4);
+                    var maxTier = 0;
+                    if (info.Tier >= 1 && info.Id != null && _roomTypes.TryGetValue(info.Id, out var typeName))
+                        _maxTierByType.TryGetValue(typeName, out maxTier);
+                    tileDraws.Add(new TileDraw
                     {
-                        if (!tilePositions.ContainsKey(info.Id))
-                        {
-                            tilePositions[info.Id] = new List<Vector2>();
-                        }
-                        tilePositions[info.Id].Add(new Vector2(tileRect.X, tileRect.Center.Y));
+                        Info = info,
+                        DisplayColor = upgradeColor ?? info.Color,
+                        TextPos = drawPos,
+                        Bg = bg,
+                        Center = rect.Center,
+                        MaxTier = maxTier,
+                    });
+
+                    if (info.IsUpgradeTarget)
+                    {
+                        if (!tilePositions.TryGetValue(info.Id, out var points))
+                            tilePositions[info.Id] = points = new List<Vector2>();
+                        points.Add(new Vector2(bg.X, bg.Center.Y));
                     }
                 }
                 catch { /* skip one bad tile */ }
             }
 
-            RenderRoomCards(freshPanel, _typeColors, tilePositions, hoveredRoomName, _spotlightActive ? _spotlightSlot : -1);
-            RenderMedallionCards(freshPanel);
+            var chipDraws = PrepareChipDraws(freshPanel, _typeColors, tilePositions, hoveredRoomName);
+            var medallionDraws = new List<MedallionDraw>();
+            PrepareMedallionDraws(freshPanel, medallionDraws);
+            var placementCells = PreparePlacementCells(tileRects, out var placementColor);
+            var placementStart = _activatedStart;
 
-            // Atziri cell label (outside the 81-tile grid; see
-            // _atziriCellRect). Drawn from the poll-validated rect
-            // only, every frame the console is open.
-            if (_hasAtziriCell && (!_tooltipRect.HasValue || !Intersects(_atziriCellRect, _tooltipRect.Value)))
+            var atziriPos = default(Vector2);
+            var atziriBg = default(RectangleF);
+            if (_hasAtziriCell)
             {
                 var hr = _atziriCellRect;
                 var atziriSize = Graphics.MeasureText("Atziri");
-                var atziriPos = new Vector2(hr.Center.X - atziriSize.X / 2, hr.Bottom - LabelBottomInset);
-                var atziriBg = DrawLabel("Atziri", atziriPos, Color.Magenta, Color.FromArgb(210, 0, 0, 0), 6f);
-                Graphics.DrawFrame(atziriBg, Color.Magenta, 1);
+                atziriPos = new Vector2(hr.Center.X - atziriSize.X / 2, hr.Bottom - LabelBottomInset);
+                atziriBg = new RectangleF(atziriPos.X - 2, atziriPos.Y - 2, atziriSize.X + 4, atziriSize.Y + 4);
             }
+
+            void DrawTempleOverlay()
+            {
+                // Placement guide: plus markers and (with upgrade lines on)
+                // flow lines to the empty cells next to the activated
+                // card's targets.
+                if (placementCells.Count > 0 && placementStart.HasValue)
+                {
+                    foreach (var c in placementCells)
+                    {
+                        if (Settings.ShowUpgradeLines.Value)
+                            DrawFlowCurve(placementStart.Value, c, placementColor);
+                        const float arm = 11f;
+                        Graphics.DrawLine(new Vector2(c.X - arm, c.Y), new Vector2(c.X + arm, c.Y), 3.5f, placementColor);
+                        Graphics.DrawLine(new Vector2(c.X, c.Y - arm), new Vector2(c.X, c.Y + arm), 3.5f, placementColor);
+                    }
+                }
+
+                foreach (var draw in tileDraws)
+                    DrawPreparedTileOverlay(draw);
+
+                // Glow frame on the hovered tile (Conq-style expanded frame).
+                if (hoveredTileRect.HasValue)
+                    DrawDiamondBorder(hoveredTileRect.Value, Color.FromArgb(200, 255, 255, 255), 3f, 6f);
+
+                DrawChipDraws(chipDraws);
+                DrawMedallionDraws(medallionDraws);
+
+                // Atziri cell label (outside the 81-tile grid; see
+                // _atziriCellRect). Drawn from the poll-validated rect
+                // only, every frame the console is open.
+                if (_hasAtziriCell)
+                {
+                    Graphics.DrawBox(atziriBg, Color.FromArgb(210, 0, 0, 0), 6f);
+                    Graphics.DrawText("Atziri", atziriPos, Color.Magenta);
+                    Graphics.DrawFrame(atziriBg, Color.Magenta, 1);
+                }
+            }
+
+            // An open tooltip stays in the foreground: the overlay is drawn
+            // into the window areas around it, so only the part of a label,
+            // chip or curve that lies under the tooltip is cut off.
+            var clipRects = ClipRectsAround(_tooltipRect);
+            if (clipRects == null)
+            {
+                DrawTempleOverlay();
+            }
+            else
+            {
+                foreach (var clip in clipRects)
+                    using (Graphics.BeginRectClip(clip, true))
+                        DrawTempleOverlay();
+            }
+        }
+
+        // Window areas outside the open tooltip box, in client coordinates.
+        // Element rects and clip rects are client-relative; only the size
+        // comes from GetWindowRectangle, which carries the window's screen
+        // position in windowed mode and must not enter the partition.
+        // Drawing the overlay inside each area keeps the tooltip readable
+        // on top while cutting only the covered part of the overlay. Null
+        // when no tooltip is up.
+        private List<RectangleF> ClipRectsAround(RectangleF? tooltip)
+        {
+            if (!tooltip.HasValue || tooltip.Value.Width <= 0f || tooltip.Value.Height <= 0f) return null;
+            var t = tooltip.Value;
+            var w = GameController.Window.GetWindowRectangle();
+            var left = Math.Clamp(t.X, 0f, w.Width);
+            var right = Math.Clamp(t.Right, 0f, w.Width);
+            var top = Math.Clamp(t.Y, 0f, w.Height);
+            var bottom = Math.Clamp(t.Bottom, 0f, w.Height);
+            if (right <= left || bottom <= top) return null;
+
+            var rects = new List<RectangleF>(4);
+            AddClipRect(rects, 0f, 0f, w.Width, top);
+            AddClipRect(rects, 0f, bottom, w.Width, w.Height - bottom);
+            AddClipRect(rects, 0f, top, left, bottom - top);
+            AddClipRect(rects, right, top, w.Width - right, bottom - top);
+            return rects;
+        }
+
+        private static void AddClipRect(List<RectangleF> rects, float x, float y, float width, float height)
+        {
+            if (width > 0.5f && height > 0.5f)
+                rects.Add(new RectangleF(x, y, width, height));
         }
 
         // Tile element index -> temple grid coordinate. Verified live
         // (10/10 non-empty rooms): column-major, index = x * 9 + y.
         private static (int X, int Y) TileCoord(int index) => (index / TempleGridSize, index % TempleGridSize);
 
-        private void RenderMedallionCards(Element panel)
+        // Pre-measured draw data for one frame; the tooltip clip path may
+        // replay the draw calls up to four times, so element reads and
+        // MeasureText live in the prepare step only.
+        private struct TileDraw
+        {
+            public TileOverlayInfo Info;
+            public Color DisplayColor;
+            public Vector2 TextPos;
+            public RectangleF Bg;
+            public Vector2 Center;
+            public int MaxTier;
+        }
+
+        private sealed class ChipLineDraw
+        {
+            public string Text;
+            public Color Color;
+            public Vector2 TextPos;
+            public Vector2 Size;
+            public bool YellowFrame;
+            public Vector2 CurveStart;
+            public List<Vector2> Targets;
+        }
+
+        private sealed class ChipDraw
+        {
+            public RectangleF Box;
+            public Color FrameColor;
+            public int FrameThickness;
+            public List<ChipLineDraw> Lines;
+        }
+
+        private sealed class MedallionDraw
+        {
+            public string Text;
+            public Vector2 Pos;
+            public Color Color;
+            public RectangleF Frame;
+        }
+
+        private void PrepareMedallionDraws(Element panel, List<MedallionDraw> draws)
         {
             if (panel?.Children == null || panel.Children.Count <= 11) return;
             var containerL1 = panel.Children[11];
@@ -907,12 +1054,20 @@ namespace IncursionHelper
                             drawPos.X = cardRect.Left - 10 - textSize.X;
 
                         var medBg = new RectangleF(drawPos.X - 2, drawPos.Y - 2, textSize.X + 4, textSize.Y + 4);
-                        if (_tooltipRect.HasValue && Intersects(medBg, _tooltipRect.Value)) continue;
-                        DrawLabel(description, drawPos, color, Color.FromArgb(210, 0, 0, 0), 8f);
-                        Graphics.DrawFrame(medBg, color, 1);
+                        draws.Add(new MedallionDraw { Text = description, Pos = drawPos, Color = color, Frame = medBg });
                     }
                 }
                 catch { /* skip one bad card */ }
+            }
+        }
+
+        private void DrawMedallionDraws(List<MedallionDraw> draws)
+        {
+            foreach (var m in draws)
+            {
+                Graphics.DrawBox(m.Frame, Color.FromArgb(210, 0, 0, 0), 8f);
+                Graphics.DrawText(m.Text, m.Pos, m.Color);
+                Graphics.DrawFrame(m.Frame, m.Color, 1);
             }
         }
 
@@ -930,12 +1085,17 @@ namespace IncursionHelper
         // Poll-built indexes (1 Hz): everything derived from tile/card
         // identity is computed here, not per frame.
         private readonly HashSet<string> _presentTileIds = new();
-        private readonly HashSet<string> _spotlightTargets = new();
-        private bool _spotlightActive;
-        private int _spotlightSlot = -1;
-        // Live game-tooltip rect (hovered card/tile), if any: overlay
-        // elements intersecting it are suppressed so tooltips stay
-        // readable (the HUD overlay otherwise draws on top).
+        // Activated (clicked) room card: the game marks the selected
+        // slot by showing Children[0] (the "Selected" card background).
+        // Its target tiles and its screen anchor drive the placement
+        // guide (plus markers + flow lines to the empty cells).
+        private int _activatedSlot = -1;
+        private readonly HashSet<string> _activatedTargets = new();
+        private Vector2? _activatedStart;
+        private DateTime _lastCardSelectPoll = DateTime.MinValue;
+        // Live game-tooltip rect (hovered card/tile), if any: the overlay is
+        // clipped to the window areas outside it so the tooltip stays in
+        // front and only the covered slice of a label/chip/curve is cut.
         private RectangleF? _tooltipRect;
         private readonly Dictionary<string, List<string>> _tilesByType = new();
         private Dictionary<string, Color> _typeColors = new();
@@ -1043,10 +1203,38 @@ namespace IncursionHelper
             }
         }
 
-        private void RenderRoomCards(Element panel, Dictionary<string, Color> typeColors, Dictionary<string, List<Vector2>> tilePositions, string hoveredRoomName, int spotlightSlot)
+        // Draw-only half of the card chips: boxes, text, yellow hover frame
+        // and flow curves from the data prepared once per frame.
+        private void DrawChipDraws(List<ChipDraw> chips)
         {
+            foreach (var chip in chips)
+            {
+                Graphics.DrawBox(chip.Box, Color.FromArgb(210, 0, 0, 0), 10f);
+                Graphics.DrawFrame(chip.Box, chip.FrameColor, chip.FrameThickness);
+                foreach (var line in chip.Lines)
+                {
+                    Graphics.DrawText(line.Text, line.TextPos, line.Color);
+                    if (line.YellowFrame)
+                    {
+                        var lineRect = new RectangleF(line.TextPos.X - 3, line.TextPos.Y - 2, line.Size.X + 6, line.Size.Y + 4);
+                        Graphics.DrawFrame(lineRect, Color.Yellow, 2);
+                    }
+                    if (line.Targets == null) continue;
+                    foreach (var endPoint in line.Targets)
+                        DrawFlowCurve(line.CurveStart, endPoint, line.Color);
+                }
+            }
+        }
+
+        // Measures every visible card chip once per frame. Curves stay off
+        // while an activated card with targets has the placement guide up
+        // (less clutter); a selected card with no targets keeps them.
+        private List<ChipDraw> PrepareChipDraws(Element panel, Dictionary<string, Color> typeColors, Dictionary<string, List<Vector2>> tilePositions, string hoveredRoomName)
+        {
+            var chips = new List<ChipDraw>();
             var cardsContainer = GetCardsContainer(panel);
-            if (cardsContainer?.Children == null) return;
+            if (cardsContainer?.Children == null) return chips;
+            var showCurves = Settings.ShowUpgradeLines.Value && !(_activatedSlot >= 0 && _activatedTargets.Count > 0);
 
             for (var slot = 0; slot < cardsContainer.Children.Count; slot++)
             {
@@ -1141,157 +1329,164 @@ namespace IncursionHelper
                 var chipW = maxLineW + 20;
                 var chipH = totalHeight + 16;
                 var chip = new RectangleF(chipX, cardRect.Center.Y - chipH / 2, chipW, chipH);
-                if (_tooltipRect.HasValue && Intersects(chip, _tooltipRect.Value)) continue;
                 var hasTargets = linesToDraw.Any(l => l.TargetId != null);
                 Color frameColor;
                 if (type != null && typeColors.TryGetValue(type, out var chipFrameColor)) frameColor = chipFrameColor;
                 else frameColor = hasTargets ? linesToDraw.First(l => l.TargetId != null).Color : Color.DimGray;
-                var slotDimmed = spotlightSlot >= 0 && slot != spotlightSlot;
-                if (slotDimmed) frameColor = Blend(frameColor, Color.Gray, 0.6f, 170);
-                Graphics.DrawBox(chip, Color.FromArgb(210, 0, 0, 0), 10f);
-                Graphics.DrawFrame(chip, frameColor, hasTargets ? 2 : 1);
 
+                var chipDraw = new ChipDraw
+                {
+                    Box = chip,
+                    FrameColor = frameColor,
+                    FrameThickness = hasTargets ? 2 : 1,
+                    Lines = new List<ChipLineDraw>(linesToDraw.Count),
+                };
                 var lineY = chip.Y + 8;
                 for (var li = 0; li < linesToDraw.Count; li++)
                 {
                     var line = linesToDraw[li];
                     var textSize = lineSizes[li];
                     var drawPos = new Vector2(chip.X + 10, lineY);
-                    Graphics.DrawText(line.Text, drawPos, slotDimmed ? Blend(line.Color, Color.Gray, 0.6f, 170) : line.Color);
-
-                    if (!string.IsNullOrEmpty(hoveredRoomName) && line.TargetId == hoveredRoomName)
+                    var lineDraw = new ChipLineDraw
                     {
-                        var lineRect = new RectangleF(drawPos.X - 3, drawPos.Y - 2, textSize.X + 6, textSize.Y + 4);
-                        Graphics.DrawFrame(lineRect, Color.Yellow, 2);
-                    }
-
-                    // Hover (AutoHide) suppresses curves: the hover
-                    // early-return passes an empty tilePositions map,
-                    // and this guard keeps lines off in the normal
-                    // path while a tile is hovered.
-                    var hoverSuppresses = Settings.AutoHideOnHover.Value && !string.IsNullOrEmpty(hoveredRoomName);
-                    if (Settings.ShowUpgradeLines.Value && line.TargetId != null && !hoverSuppresses &&
-                        tilePositions.TryGetValue(line.TargetId, out var positions))
-                    {
-                        var startPoint = new Vector2(chip.Right, drawPos.Y + textSize.Y / 2);
-                        foreach (var endPoint in positions)
-                        {
-                            if (_tooltipRect.HasValue)
-                            {
-                                var curveBox = new RectangleF(
-                                    Math.Min(startPoint.X, endPoint.X), Math.Min(startPoint.Y, endPoint.Y),
-                                    Math.Abs(endPoint.X - startPoint.X), Math.Abs(endPoint.Y - startPoint.Y));
-                                if (Intersects(curveBox, _tooltipRect.Value)) continue;
-                            }
-                            DrawFlowCurve(startPoint, endPoint, slotDimmed ? Blend(line.Color, Color.Gray, 0.6f, 150) : line.Color);
-                        }
-                    }
-
+                        Text = line.Text,
+                        Color = line.Color,
+                        TextPos = drawPos,
+                        Size = textSize,
+                        YellowFrame = !string.IsNullOrEmpty(hoveredRoomName) && line.TargetId == hoveredRoomName,
+                        CurveStart = new Vector2(chip.Right, drawPos.Y + textSize.Y / 2),
+                    };
+                    if (showCurves && line.TargetId != null && tilePositions.TryGetValue(line.TargetId, out var positions))
+                        lineDraw.Targets = positions;
+                    chipDraw.Lines.Add(lineDraw);
                     lineY += textSize.Y + 4;
                 }
+                chips.Add(chipDraw);
             }
+            return chips;
         }
 
-        private static bool Intersects(RectangleF a, RectangleF b)
-            => a.X < b.Right && a.Right > b.X && a.Y < b.Bottom && a.Bottom > b.Y;
-
-        // Spotlight: hovering a room card highlights only its flows.
-        // Hit test covers the slot element plus the chip zone to its
-        // right (chips are drawn outside the slot rect).
-        private void ComputeSpotlight(Element panel)
+        // Per-frame card state: the activated (clicked) card drives the
+        // placement guide, and the card's game tooltip rect is recorded
+        // only while the mouse is on the card itself. The old hover
+        // spotlight (dimming every other card and non-target tile on
+        // mouse-over) is gone: it turned tiles transparent over the
+        // chip zone as well, which read as random fading.
+        private void ComputeCardState(Element panel)
         {
-            _spotlightActive = false;
-            _spotlightSlot = -1;
-            _spotlightTargets.Clear();
             _tooltipRect = null;
             var cardsContainer = GetCardsContainer(panel);
-            if (cardsContainer?.Children == null) return;
+            var cards = cardsContainer?.Children;
+            if (cards == null) return;
+
+            // Selected card background (verified live 2026-12-15:
+            // Incursion2CardBgRegularSelected.dds, Children[0] visible only
+            // on the clicked slot, not on hover). Selection changes only on
+            // a click, so scan at 10 Hz instead of every frame: the per-slot
+            // Children reads are the expensive part of this function.
+            if ((DateTime.UtcNow - _lastCardSelectPoll).TotalMilliseconds >= 100)
+            {
+                _lastCardSelectPoll = DateTime.UtcNow;
+                _activatedSlot = -1;
+                _activatedTargets.Clear();
+                _activatedStart = null;
+                for (var slot = 0; slot < cards.Count; slot++)
+                {
+                    try
+                    {
+                        var roomName = GetSlotRoomName(slot);
+                        if (string.IsNullOrEmpty(roomName)) continue;
+                        var slotEl = cards[slot];
+                        if (slotEl == null || !slotEl.IsVisible) continue;
+                        var slotKids = slotEl.Children;
+                        if (slotKids == null || slotKids.Count == 0 || !slotKids[0].IsVisible) continue;
+                        _activatedSlot = slot;
+                        var r = slotEl.GetClientRect();
+                        _activatedStart = new Vector2(r.Right, r.Center.Y);
+                        CollectCardTargets(roomName, _activatedTargets);
+                        break;
+                    }
+                    catch { /* skip slot */ }
+                }
+            }
+
+            // Tooltip only over the card rect itself. The chip zone to the
+            // right shares a pooled tooltip whose IsVisible stays true, so
+            // trusting it there hid the chip text even though no game
+            // tooltip was showing.
+            if (!Settings.AutoHideOnHover.Value) return;
             var mouse = Input.MousePosition;
-            for (var slot = 0; slot < cardsContainer.Children.Count; slot++)
+            for (var slot = 0; slot < cards.Count; slot++)
             {
                 try
                 {
-                    var roomName = GetSlotRoomName(slot);
-                    if (string.IsNullOrEmpty(roomName)) continue;
-                    var slotEl = cardsContainer.Children[slot];
+                    var slotEl = cards[slot];
                     if (slotEl == null || !slotEl.IsVisible) continue;
                     var r = slotEl.GetClientRect();
-                    if (mouse.X < r.X || mouse.X > r.Right + 340 || mouse.Y < r.Y || mouse.Y > r.Bottom) continue;
-
-                    _spotlightSlot = slot;
-                    try
-                    {
-                        var tip = slotEl.Tooltip;
-                        if (tip != null && tip.IsVisible) _tooltipRect = tip.GetClientRect();
-                    }
-                    catch { /* tooltip unreadable; overlay draws normally */ }
-                    if (!_roomTypes.TryGetValue(roomName, out var type)) return;
-                    if (_upgradedBy.TryGetValue(type, out var targets))
-                        foreach (var t in targets)
-                            if (_presentTileIds.Contains(t)) _spotlightTargets.Add(t);
-                    if (_conversions.TryGetValue(type, out var conversions))
-                        foreach (var (fromType, _) in conversions)
-                            if (_tilesByType.TryGetValue(fromType, out var fromIds))
-                                foreach (var f in fromIds) _spotlightTargets.Add(f);
-                    if (_upgradersByRoomName.TryGetValue(roomName, out var upgraderTypes))
-                        foreach (var ut in upgraderTypes)
-                            if (_tilesByType.TryGetValue(ut, out var uids) && uids.Count > 0) _spotlightTargets.Add(uids[0]);
-                    // Path cards place next to the existing path
-                    // network: mark empty cells around placed Paths.
-                    if (type == "Path" && _tilesByType.TryGetValue("Path", out var pathIds))
-                        foreach (var pid in pathIds) _spotlightTargets.Add(pid);
-                    _spotlightActive = _spotlightTargets.Count > 0;
-                    return;
+                    if (mouse.X < r.X || mouse.X > r.Right || mouse.Y < r.Y || mouse.Y > r.Bottom) continue;
+                    var tip = slotEl.Tooltip;
+                    if (tip != null && tip.IsVisible) _tooltipRect = tip.GetClientRect();
+                    break;
                 }
                 catch { /* skip slot */ }
             }
         }
 
-        // Placement highlights: while hovering a card, empty cells
-        // adjacent to the tiles it affects (upgrade/conversion
-        // targets) get a chain-color border and a bright plus \u2014
-        // those are the squares where placing the card interacts
-        // with them, shown on hover without clicking anything.
-        private void DrawPlacementHighlights(Element tilesContainer)
+        // Tiles a card affects when placed: upgraded types present on the
+        // board, conversion sources, the room type it is upgraded by, and
+        // the existing Path network.
+        private void CollectCardTargets(string roomName, HashSet<string> targets)
         {
-            if (_spotlightSlot < 0 || _spotlightTargets.Count == 0) return;
-            var kids = tilesContainer?.Children;
-            if (kids == null) return;
+            if (!_roomTypes.TryGetValue(roomName, out var type)) return;
+            if (_upgradedBy.TryGetValue(type, out var upgradedTargets))
+                foreach (var t in upgradedTargets)
+                    if (_presentTileIds.Contains(t) && !_maxTierRooms.Contains(t)) targets.Add(t);
+            if (_conversions.TryGetValue(type, out var conversions))
+                foreach (var (fromType, _) in conversions)
+                    if (_tilesByType.TryGetValue(fromType, out var fromIds))
+                        foreach (var f in fromIds) targets.Add(f);
+            if (_upgradersByRoomName.TryGetValue(roomName, out var upgraderTypes))
+                foreach (var ut in upgraderTypes)
+                    if (_tilesByType.TryGetValue(ut, out var uids) && uids.Count > 0) targets.Add(uids[0]);
+            // Path cards place next to the existing path network: mark
+            // empty cells around placed Paths.
+            if (type == "Path" && _tilesByType.TryGetValue("Path", out var pathIds))
+                foreach (var pid in pathIds) targets.Add(pid);
+        }
 
-            var color = Color.LimeGreen;
-            var hoveredName = GetSlotRoomName(_spotlightSlot);
-            if (hoveredName != null && _roomTypes.TryGetValue(hoveredName, out var hoveredType) &&
-                _typeColors.TryGetValue(hoveredType, out var chainColor))
+        // Placement guide cells: while a room card is activated (clicked),
+        // empty cells adjacent to the tiles it affects get a solid plus in
+        // the chain colour and (with upgrade lines on) a flow line from the
+        // card to the spot. Measured once per frame from the shared tile
+        // rects; hovering a card does not draw the guide.
+        private List<Vector2> PreparePlacementCells(RectangleF[] tileRects, out Color color)
+        {
+            color = Color.LimeGreen;
+            var cells = new List<Vector2>();
+            if (_activatedSlot < 0 || _activatedTargets.Count == 0 || !_activatedStart.HasValue) return cells;
+
+            var activatedName = GetSlotRoomName(_activatedSlot);
+            if (activatedName != null && _roomTypes.TryGetValue(activatedName, out var activatedType) &&
+                _typeColors.TryGetValue(activatedType, out var chainColor))
                 color = chainColor;
-            var borderColor = Color.FromArgb(128, color.R, color.G, color.B);
 
-            using (Graphics.SetTextScale(2.6f))
+            for (var x = 0; x < TempleGridSize; x++)
+            for (var y = 0; y < TempleGridSize; y++)
             {
-                for (var x = 0; x < TempleGridSize; x++)
-                for (var y = 0; y < TempleGridSize; y++)
-                {
-                    if (_cachedTileOverlays.ContainsKey((x, y))) continue;
-                    var adjacentTarget =
-                        (_cachedTileOverlays.TryGetValue((x - 1, y), out var n1) && _spotlightTargets.Contains(n1.Id)) ||
-                        (_cachedTileOverlays.TryGetValue((x + 1, y), out var n2) && _spotlightTargets.Contains(n2.Id)) ||
-                        (_cachedTileOverlays.TryGetValue((x, y - 1), out var n3) && _spotlightTargets.Contains(n3.Id)) ||
-                        (_cachedTileOverlays.TryGetValue((x, y + 1), out var n4) && _spotlightTargets.Contains(n4.Id));
-                    if (!adjacentTarget) continue;
-                    try
-                    {
-                        var idx = x * TempleGridSize + y;
-                        if (idx < 0 || idx >= kids.Count) continue;
-                        var rect = kids[idx].GetClientRect();
-                        DrawDiamondBorder(rect, borderColor, 2.5f, -7f);
-                        var c = rect.Center;
-                        const float arm = 11f;
-                        var plusColor = Color.FromArgb(120, 140, 255, 160);
-                        Graphics.DrawLine(new Vector2(c.X - arm, c.Y), new Vector2(c.X + arm, c.Y), 3.5f, plusColor);
-                        Graphics.DrawLine(new Vector2(c.X, c.Y - arm), new Vector2(c.X, c.Y + arm), 3.5f, plusColor);
-                    }
-                    catch { /* skip one bad cell */ }
-                }
+                if (_cachedTileOverlays.ContainsKey((x, y))) continue;
+                var adjacentTarget =
+                    (_cachedTileOverlays.TryGetValue((x - 1, y), out var n1) && _activatedTargets.Contains(n1.Id)) ||
+                    (_cachedTileOverlays.TryGetValue((x + 1, y), out var n2) && _activatedTargets.Contains(n2.Id)) ||
+                    (_cachedTileOverlays.TryGetValue((x, y - 1), out var n3) && _activatedTargets.Contains(n3.Id)) ||
+                    (_cachedTileOverlays.TryGetValue((x, y + 1), out var n4) && _activatedTargets.Contains(n4.Id));
+                if (!adjacentTarget) continue;
+                var idx = x * TempleGridSize + y;
+                if (idx < 0 || idx >= tileRects.Length) continue;
+                var rect = tileRects[idx];
+                if (rect.Width <= 0f || rect.Height <= 0f) continue;
+                cells.Add(rect.Center);
             }
+            return cells;
         }
 
         private void UpdateTempleCache(Element panel, Element tilesContainer)
@@ -1440,43 +1635,29 @@ namespace IncursionHelper
             return new TileOverlayInfo { Id = id, Text = text ?? "", Color = color, Destabilizes = destab, Tier = tier, Connections = connections };
         }
 
-        private RectangleF DrawTileOverlay(Element tile, TileOverlayInfo info, Color? upgradeColor, bool dimmed = false)
+        private void DrawPreparedTileOverlay(TileDraw draw)
         {
-            var isGeneric = info.Color == Color.LightGray;
-
-            if (isGeneric && !info.IsUpgradeTarget && string.IsNullOrEmpty(info.Text)) return RectangleF.Empty;
-
-            var displayColor = upgradeColor ?? info.Color;
-            if (dimmed) displayColor = Blend(displayColor, Color.Gray, 0.62f, 165);
-
-            var rect = tile.GetClientRect();
-            var center = rect.Center;
-            var textSize = Graphics.MeasureText(info.Text);
-            var drawPos = new Vector2(center.X - textSize.X / 2, rect.Bottom - LabelBottomInset);
-
-            var bgRect = DrawLabel(info.Text, drawPos, displayColor, Color.FromArgb(dimmed ? 165 : 210, 0, 0, 0), 6f);
-            Graphics.DrawFrame(bgRect, displayColor, info.IsUpgradeTarget ? 2 : 1);
+            Graphics.DrawBox(draw.Bg, Color.FromArgb(210, 0, 0, 0), 6f);
+            Graphics.DrawText(draw.Info.Text, draw.TextPos, draw.DisplayColor);
+            Graphics.DrawFrame(draw.Bg, draw.DisplayColor, draw.Info.IsUpgradeTarget ? 2 : 1);
 
             // Tier pips under the pill: filled = current tier, hollow = remaining.
-            if (info.Tier >= 1 && info.Id != null && _roomTypes.TryGetValue(info.Id, out var typeName) &&
-                _maxTierByType.TryGetValue(typeName, out var maxTier) && maxTier > 1)
+            if (draw.MaxTier > 1 && draw.Info.Tier >= 1)
             {
-                var pipY = bgRect.Bottom + 8;
-                var totalW = maxTier * 10 - 4;
-                var pipX = center.X - totalW / 2f;
-                for (var t = 1; t <= maxTier; t++)
+                var pipY = draw.Bg.Bottom + 8;
+                var totalW = draw.MaxTier * 10 - 4;
+                var pipX = draw.Center.X - totalW / 2f;
+                for (var t = 1; t <= draw.MaxTier; t++)
                 {
                     var pipCenter = new Vector2(pipX + (t - 1) * 10 + 3, pipY);
-                    if (t <= info.Tier) Graphics.DrawCircleFilled(pipCenter, 3.2f, displayColor, 12);
-                    else Graphics.DrawCircle(pipCenter, 3.2f, displayColor, 1.5f);
+                    if (t <= draw.Info.Tier) Graphics.DrawCircleFilled(pipCenter, 3.2f, draw.DisplayColor, 12);
+                    else Graphics.DrawCircle(pipCenter, 3.2f, draw.DisplayColor, 1.5f);
                 }
             }
 
             // Destabilise warning pip (replaces the old "(1-Use)" suffix).
-            if (info.Destabilizes)
-                DrawWarningPip(new Vector2(bgRect.Right, bgRect.Top));
-
-            return bgRect;
+            if (draw.Info.Destabilizes)
+                DrawWarningPip(new Vector2(draw.Bg.Right, draw.Bg.Top));
         }
 
         // Diamond outline following the isometric cell shape (the tile
@@ -1590,7 +1771,7 @@ namespace IncursionHelper
 
             var baseColor = Color.FromArgb(85, color);
             for (var segmentIdx = 1; segmentIdx < _arcPoints.Count; segmentIdx++)
-                Graphics.DrawLine(_arcPoints[segmentIdx - 1], _arcPoints[segmentIdx], 2f, baseColor);
+                DrawLineClipped(_arcPoints[segmentIdx - 1], _arcPoints[segmentIdx], 2f, baseColor);
 
             var flowColor = Color.FromArgb(225, color);
             var animT = Settings.AnimatePedestals.Value ? AnimNow() : 0f;
@@ -1603,16 +1784,70 @@ namespace IncursionHelper
                 var startD = Math.Max(d, 0f);
                 var endD = Math.Min(d + dashLen, maxEnd);
                 if (endD <= startD) continue;
-                Graphics.DrawLine(PointAtArcDistance(startD), PointAtArcDistance(endD), 3f, flowColor);
+                DrawLineClipped(PointAtArcDistance(startD), PointAtArcDistance(endD), 3f, flowColor);
             }
 
-            var endDir = _arcPoints[_arcPoints.Count - 1] - lastPrev;
+            var tip = _arcPoints[_arcPoints.Count - 1];
+            var endDir = tip - lastPrev;
             var endLen = endDir.Length();
-            if (endLen >= 0.001f)
+            if (endLen >= 0.001f && (!_tooltipRect.HasValue || !_tooltipRect.Value.Contains(tip)))
             {
                 endDir /= endLen;
-                DrawArrowHead(_arcPoints[_arcPoints.Count - 1], endDir, 13f, color);
+                DrawArrowHead(tip, endDir, 13f, color);
             }
+        }
+
+        // Draw a line with the part under the live game tooltip cut
+        // out, so the curve disappears behind the tooltip box and comes
+        // out at its edge instead of crossing the text.
+        private void DrawLineClipped(Vector2 a, Vector2 b, float thickness, Color color)
+        {
+            if (!_tooltipRect.HasValue)
+            {
+                Graphics.DrawLine(a, b, thickness, color);
+                return;
+            }
+            if (!ClipSegmentInside(_tooltipRect.Value, a, b, out var t0, out var t1))
+            {
+                Graphics.DrawLine(a, b, thickness, color);
+                return;
+            }
+            if (t0 > 0f)
+                Graphics.DrawLine(a, Vector2.Lerp(a, b, t0), thickness, color);
+            if (t1 < 1f)
+                Graphics.DrawLine(Vector2.Lerp(a, b, t1), b, thickness, color);
+        }
+
+        // Liang-Barsky: the parameter range [t0, t1] of segment a->b
+        // lying inside rect. False when the segment misses the rect.
+        private static bool ClipSegmentInside(RectangleF rect, Vector2 a, Vector2 b, out float t0, out float t1)
+        {
+            t0 = 0f;
+            t1 = 1f;
+            var dx = b.X - a.X;
+            var dy = b.Y - a.Y;
+            return ClipEdge(-dx, a.X - rect.X, ref t0, ref t1)
+                && ClipEdge(dx, rect.Right - a.X, ref t0, ref t1)
+                && ClipEdge(-dy, a.Y - rect.Y, ref t0, ref t1)
+                && ClipEdge(dy, rect.Bottom - a.Y, ref t0, ref t1)
+                && t0 <= t1;
+        }
+
+        private static bool ClipEdge(float p, float q, ref float t0, ref float t1)
+        {
+            if (Math.Abs(p) < 1e-6f) return q >= 0f;
+            var r = q / p;
+            if (p < 0f)
+            {
+                if (r > t1) return false;
+                if (r > t0) t0 = r;
+            }
+            else
+            {
+                if (r < t0) return false;
+                if (r < t1) t1 = r;
+            }
+            return true;
         }
 
         #endregion
