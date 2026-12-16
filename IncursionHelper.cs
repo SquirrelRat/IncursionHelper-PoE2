@@ -361,7 +361,6 @@ namespace IncursionHelper
             _pollTiles = null;
             _hasAtziriCell = false;
             _atziriCellRect = default;
-            _foundConsolePanel = null;
             _lastTempleUpdate = DateTime.MinValue;
             _presentTileIds.Clear();
             _activatedSlot = -1;
@@ -607,46 +606,58 @@ namespace IncursionHelper
         #region Rendering - UI Panels
         #region TempleConsolePanel workaround
         // The console panel is reached purely through the public UI
-        // tree: IngameUi.Children[67] (stable across every live probe
-        // this session; the top-level list is fixed-order panels, not
-        // pooled content), validated by tile shape before use. If the
-        // index ever shifts (game patch adds/removes a panel), shape
-        // validation fails and resolution falls back to the cached
-        // panel, then a live tree signature search. No raw memory
-        // offsets anywhere in this region.
+        // tree: a top-level IngameUi child validated by tile shape (a
+        // direct child with exactly TempleTileCount tiles) and by its
+        // "Temple Console" header, never by a fixed index. The list
+        // index moves between game patches and sessions (verified live:
+        // 67 on 2026-12-14, 68 on 2026-12-16), so the slot is cached as
+        // an index, validated every frame, and re-searched at 1 Hz
+        // when that fails. The cached index is deliberately NOT cleared
+        // by ResetTempleCaches: clearing it made the fallback resolve
+        // one frame and miss the next, flashing the overlay at 1 Hz.
+        // No raw memory offsets anywhere in this region.
         //
         // The typed IngameUIElements.TempleConsolePanel property is
         // deliberately NOT used: verified live 2026-12-14 it returns a
         // stale object (IsValid=False, Tiles=null) while the real
-        // console is open. If upstream fixes that mapping, Children[67]
-        // can be replaced by the typed property here in one place.
-        private Element _foundConsolePanel;
+        // console is open.
+        private int _consolePanelIndex = -1;
         private DateTime _lastConsoleSearch = DateTime.MinValue;
 
         private Element ResolveTempleConsolePanel(IngameUIElements ui)
         {
-            // Fast path: the known top-level slot for the console,
-            // shape-validated so an index shift cannot silently pick
-            // the wrong panel.
-            try
+            var tops = ui.Children;
+            if (tops == null) return null;
+
+            if (_consolePanelIndex >= 0 && _consolePanelIndex < tops.Count)
             {
-                if (ui.Children != null && ui.Children.Count > 67)
+                try
                 {
-                    var candidate = ui.Children[67];
+                    var candidate = tops[_consolePanelIndex];
                     if (candidate != null && candidate.IsVisible && HasTempleTiles(candidate))
                         return candidate;
                 }
+                catch { /* fall through to search */ }
             }
-            catch { /* fall through to cache/search */ }
 
-            var cacheValid = _foundConsolePanel != null && _foundConsolePanel.IsVisible && HasTempleTiles(_foundConsolePanel);
-            if (!cacheValid && DateTime.UtcNow - _lastConsoleSearch >= TimeSpan.FromSeconds(1))
+            if (DateTime.UtcNow - _lastConsoleSearch >= TimeSpan.FromSeconds(1))
             {
                 _lastConsoleSearch = DateTime.UtcNow;
-                _foundConsolePanel = FindTempleConsolePanel(ui);
-                cacheValid = _foundConsolePanel != null;
+                for (var i = 0; i < tops.Count; i++)
+                {
+                    try
+                    {
+                        var panel = tops[i];
+                        if (panel == null || !panel.IsVisible) continue;
+                        if (!HasTempleTiles(panel) || !HasTempleConsoleHeader(panel)) continue;
+                        _consolePanelIndex = i;
+                        return panel;
+                    }
+                    catch { /* skip one bad panel */ }
+                }
+                _consolePanelIndex = -1;
             }
-            return cacheValid && _foundConsolePanel.IsVisible ? _foundConsolePanel : null;
+            return null;
         }
 
         // Shape check shared with the poll path: a direct child
@@ -660,18 +671,6 @@ namespace IncursionHelper
                 if (child?.Children != null && child.Children.Count == TempleTileCount)
                     return true;
             return false;
-        }
-
-        private static Element FindTempleConsolePanel(IngameUIElements ui)
-        {
-            var tops = ui.Children;
-            if (tops == null) return null;
-            foreach (var panel in tops)
-            {
-                if (!HasTempleTiles(panel)) continue;
-                if (HasTempleConsoleHeader(panel)) return panel;
-            }
-            return null;
         }
 
         private static bool HasTempleConsoleHeader(Element panel)
